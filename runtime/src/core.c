@@ -365,6 +365,12 @@ void dispatch(CPU *c, uint64_t target)
         if (w64_trace && i < g_nimp_slots) w64_log("[imp] %s", s->name);
 #else
         if (w64_trace && i < HLE_COUNT) w64_log("[imp] %s", s->name);
+#ifdef __APPLE__
+        if (i < HLE_COUNT) {
+            extern void mew_set_thread_op(const char *op);
+            mew_set_thread_op(s->name);
+        }
+#endif
 #endif
         t_cur_slot = i;
         if (!s->fn) unimpl_import(c);

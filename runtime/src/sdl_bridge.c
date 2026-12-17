@@ -194,14 +194,102 @@ void w64_apply_render_size(SDL_Window *w)
 #endif
 }
 
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+extern void mew_boot_log(const char *fmt, ...);
+#endif
+static void SDL_Init_(CPU *c)
+{
+    uint32_t flags = AU(0);
+#ifdef __APPLE__
+    mew_boot_log("[sdl_bridge] SDL_Init(%#x) on main queue...", flags);
+    __block bool r = false;
+    if (dispatch_queue_get_label(DISPATCH_CURRENT_QUEUE_LABEL) == dispatch_queue_get_label(dispatch_get_main_queue())) {
+        r = SDL_Init(flags);
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            r = SDL_Init(flags);
+        });
+    }
+    mew_boot_log("[sdl_bridge] SDL_Init(%#x) -> %d (%s)", flags, (int)r, r ? "" : SDL_GetError());
+#else
+    bool r = SDL_Init(flags);
+#endif
+    RET((uint64_t)r);
+}
 static void SDL_CreateWindow_(CPU *c)
 {
     SDL_WindowFlags fl = (SDL_WindowFlags)A(3);
     if (force_fullscreen()) fl |= SDL_WINDOW_FULLSCREEN;
-    SDL_Window *w = SDL_CreateWindow(AS(0), AI(1), AI(2), fl);
-    w64_log("[sdl] CreateWindow %dx%d flags %#llx -> %p", AI(1), AI(2), (unsigned long long)fl, (void *)w);
+    const char *title = AS(0);
+    int ww = AI(1), wh = AI(2);
+#ifdef __APPLE__
+    mew_boot_log("[sdl_bridge] calling SDL_CreateWindow %dx%d flags=%#llx", ww, wh, (unsigned long long)fl);
+    __block SDL_Window *w = NULL;
+    __block const char *err = "";
+    void (^do_create)(void) = ^{
+        w = SDL_CreateWindow(title, ww, wh, fl);
+        if (!w) err = SDL_GetError();
+    };
+    if (dispatch_queue_get_label(DISPATCH_CURRENT_QUEUE_LABEL) == dispatch_queue_get_label(dispatch_get_main_queue())) {
+        do_create();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), do_create);
+    }
+    mew_boot_log("[sdl_bridge] SDL_CreateWindow -> %p (err='%s')", (void *)w, err);
+#else
+    SDL_Window *w = SDL_CreateWindow(title, ww, wh, fl);
+#endif
+    w64_log("[sdl] CreateWindow %dx%d flags %#llx -> %p", ww, wh, (unsigned long long)fl, (void *)w);
     w64_apply_render_size(w);
     RET((uintptr_t)w);
+}
+static void SDL_DestroyWindow_(CPU *c)
+{
+    SDL_Window *w = AP(0);
+#ifdef __APPLE__
+    mew_boot_log("[sdl_bridge] SDL_DestroyWindow(%p) on main queue...", (void *)w);
+    if (dispatch_queue_get_label(DISPATCH_CURRENT_QUEUE_LABEL) == dispatch_queue_get_label(dispatch_get_main_queue())) {
+        SDL_DestroyWindow(w);
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            SDL_DestroyWindow(w);
+        });
+    }
+    mew_boot_log("[sdl_bridge] SDL_DestroyWindow(%p) done!", (void *)w);
+#else
+    SDL_DestroyWindow(w);
+#endif
+    RETV();
+}
+static void SDL_GetWindowSizeInPixels_(CPU *c)
+{
+    SDL_Window *w = AP(0);
+    int pw = 0, ph = 0;
+    bool r = SDL_GetWindowSizeInPixels(w, &pw, &ph);
+#ifdef __APPLE__
+    if (r && pw > 1400) { pw /= 2; ph /= 2; }
+#endif
+    if (A(1)) wr32(A(1), (uint32_t)pw);
+    if (A(2)) wr32(A(2), (uint32_t)ph);
+    RET((uint64_t)r);
+}
+static void SDL_ShowWindow_(CPU *c)
+{
+    SDL_Window *w = AP(0);
+#ifdef __APPLE__
+    mew_boot_log("[sdl_bridge] SDL_ShowWindow(%p) on main queue", (void *)w);
+    if (dispatch_queue_get_label(DISPATCH_CURRENT_QUEUE_LABEL) == dispatch_queue_get_label(dispatch_get_main_queue())) {
+        SDL_ShowWindow(w);
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            SDL_ShowWindow(w);
+        });
+    }
+    RET(1);
+#else
+    RET((uint64_t)SDL_ShowWindow(w));
+#endif
 }
 static void SDL_SetWindowFullscreen_(CPU *c)
 {
@@ -538,9 +626,27 @@ static void SDL_GL_CreateContext_(CPU *c)
     if (ctx) w64_gl_on_context();
     RET((uintptr_t)ctx);
 }
+static void SDL_GL_SwapWindow_(CPU *c)
+{
+    SDL_Window *w = AP(0);
+#ifdef __APPLE__
+    static int sw_cnt = 0;
+    if (sw_cnt < 3) {
+        sw_cnt++;
+        mew_boot_log("[sdl_bridge] SDL_GL_SwapWindow(%p) #%d", (void *)w, sw_cnt);
+    }
+#endif
+    RET((uint64_t)SDL_GL_SwapWindow(w));
+}
 static void SDL_GL_MakeCurrent_(CPU *c)
 {
+#ifdef __APPLE__
+    mew_boot_log("[sdl_bridge] SDL_GL_MakeCurrent(%p, %p) enter", AP(0), AP(1));
+#endif
     bool r = SDL_GL_MakeCurrent(AP(0), (SDL_GLContext)AP(1));
+#ifdef __APPLE__
+    mew_boot_log("[sdl_bridge] SDL_GL_MakeCurrent -> %d", (int)r);
+#endif
     if (r && A(1)) w64_gl_on_context();
     RET(r);
 }
@@ -741,8 +847,12 @@ static const w64_export_t sdl_exports[] = {
     { "w64sdl.dll", "SDL_GetPlatform", SDL_GetPlatform_ },
     { "w64sdl.dll", "SDL_PollEvent", SDL_PollEvent_ },
     { "w64sdl.dll", "SDL_GetMouseState", SDL_GetMouseState_ },
+    { "w64sdl.dll", "SDL_Init", SDL_Init_ },
     { "w64sdl.dll", "SDL_CreateWindow", SDL_CreateWindow_ },
+    { "w64sdl.dll", "SDL_DestroyWindow", SDL_DestroyWindow_ },
+    { "w64sdl.dll", "SDL_ShowWindow", SDL_ShowWindow_ },
     { "w64sdl.dll", "SDL_SetWindowFullscreen", SDL_SetWindowFullscreen_ },
+    { "w64sdl.dll", "SDL_GetWindowSizeInPixels", SDL_GetWindowSizeInPixels_ },
     { "w64sdl.dll", "SDL_GetCurrentDisplayMode", SDL_GetCurrentDisplayMode_ },
     { "w64sdl.dll", "SDL_GetDesktopDisplayMode", SDL_GetDesktopDisplayMode_ },
     { "w64sdl.dll", "SDL_GetPerformanceCounter", SDL_GetPerformanceCounter_ },
@@ -766,6 +876,7 @@ static const w64_export_t sdl_exports[] = {
     { "w64sdl.dll", "SDL_GL_SetAttribute", SDL_GL_SetAttribute_ },
     { "w64sdl.dll", "SDL_GL_CreateContext", SDL_GL_CreateContext_ },
     { "w64sdl.dll", "SDL_GL_MakeCurrent", SDL_GL_MakeCurrent_ },
+    { "w64sdl.dll", "SDL_GL_SwapWindow", SDL_GL_SwapWindow_ },
     { "w64sdl.dll", "SDL_GL_GetProcAddress", SDL_GL_GetProcAddress_ },
     { "w64sdl.dll", "SDL_EGL_GetProcAddress", SDL_EGL_GetProcAddress_ },
     { "w64sdl.dll", "SDL_ShowSimpleMessageBox", SDL_ShowSimpleMessageBox_ },

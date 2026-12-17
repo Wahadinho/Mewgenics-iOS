@@ -5,7 +5,8 @@ typedef struct { const char *name; w64_fn fn; } sdl_proc_t;
 extern const sdl_proc_t sdl_procs[];
 extern const unsigned sdl_proc_count;
 
-#define SDLT_TRACE(n) do { if (w64_trace >= 2) w64_log("[sdl] %s", n); } while (0)
+extern void mew_set_thread_op(const char *op);
+#define SDLT_TRACE(n) do { mew_set_thread_op(n); if (w64_trace >= 2) w64_log("[sdl] %s", n); } while (0)
 
 /* printf with Win64 argument passing: either the remaining register/stack
  * arguments of the current host-function call, or a Win64 va_list (a pointer

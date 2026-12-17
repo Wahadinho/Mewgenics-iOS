@@ -1,3 +1,11 @@
+#ifdef __APPLE__
+#ifndef MAP_FIXED_NOREPLACE
+#define MAP_FIXED_NOREPLACE 0
+#endif
+#ifndef MAP_NORESERVE
+#define MAP_NORESERVE 0
+#endif
+#endif
 /*
  * w64.h - Win64 guest runtime for the Mewgenics static recompilation.
  *

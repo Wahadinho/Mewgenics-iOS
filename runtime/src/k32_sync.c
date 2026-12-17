@@ -37,12 +37,19 @@ uint64_t w64_thread_id(void);
  * accounted separately, are still swappable, and never touch the flash like a file would.
  * Page runs of 64 KB granules, first fit, coalescing free list; freed runs are punched out so
  * the pages go back to the system at once. */
+#ifdef __APPLE__
+#include <fcntl.h>
+#define BIG_MIN   (128u << 10)
+#define GRAN      (64u << 10)
+#define ARENA     (4ull << 30)
+#else
 #include <sys/syscall.h>
 #include <linux/falloc.h>
 #include <fcntl.h>
-#define BIG_MIN   (64u << 10)
+#define BIG_MIN   (128u << 10)
 #define GRAN      (64u << 10)
 #define ARENA     (48ull << 30)
+#endif
 static uint8_t *g_arena;
 static int g_arena_fd = -1, g_arena_state;      /* 0 = untried, 1 = on, -1 = off */
 static struct run { uint64_t start, len; } *g_free;
@@ -72,6 +79,30 @@ static int arena_on(void)
 #endif
         g_arena_state = -1;
         if (want) {
+#ifdef __APPLE__
+            int fd = -1;
+            extern char w64_userdir[1024];
+            if (w64_userdir[0]) {
+                char apath[1200];
+                snprintf(apath, sizeof apath, "%s/tmp_arena.bin", w64_userdir);
+                unlink(apath);
+                fd = open(apath, O_RDWR | O_CREAT | O_TRUNC, 0600);
+                if (fd >= 0) {
+                    ftruncate(fd, (off_t)ARENA);
+                    unlink(apath);
+                }
+            }
+            void *b = (fd >= 0)
+                ? mmap(NULL, ARENA, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)
+                : mmap(NULL, ARENA, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            if (b != MAP_FAILED) {
+                g_arena = b; g_arena_fd = fd; g_arena_state = 1;
+                g_capfree = 1024; g_free = malloc(sizeof *g_free * (size_t)g_capfree);
+                g_free[0].start = 0; g_free[0].len = ARENA / GRAN; g_nfree = 1;
+                w64_log("[lowmem] big allocations (>= %u KB) in a %llu GB %s arena",
+                    BIG_MIN >> 10, (unsigned long long)(ARENA >> 30), fd >= 0 ? "flash-file" : "anon");
+            }
+#else
             int fd = (int)syscall(__NR_memfd_create, "w64heap", 0u);
             if (fd >= 0 && ftruncate(fd, (off_t)ARENA) == 0) {
                 void *b = mmap(NULL, ARENA, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_NORESERVE, fd, 0);
@@ -82,7 +113,8 @@ static int arena_on(void)
                     w64_log("[lowmem] big allocations (>= %u KB) in a %llu GB memfd arena", BIG_MIN >> 10, (unsigned long long)(ARENA >> 30));
                 }
             }
-            if (g_arena_state < 0) w64_log("[lowmem] memfd arena unavailable (%s)", strerror(errno));
+#endif
+            if (g_arena_state < 0) w64_log("[lowmem] arena unavailable (%s)", strerror(errno));
         }
     }
     pthread_mutex_unlock(&g_arena_mu);
@@ -157,7 +189,16 @@ static void arena_free(void *p, size_t bytes)
     }
     if (!do_punch) { pthread_mutex_unlock(&g_arena_mu); return; }
     pthread_mutex_unlock(&g_arena_mu);
+#ifdef __APPLE__
+    if (g_arena_fd >= 0) {
+        struct fpunchhole ph = { 0, 0, (off_t)(punch_st * GRAN), (off_t)(punch_len * GRAN) };
+        fcntl(g_arena_fd, F_PUNCHHOLE, &ph);
+    } else {
+        mmap(g_arena + punch_st * GRAN, (size_t)(punch_len * GRAN), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+    }
+#else
     fallocate(g_arena_fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)(punch_st * GRAN), (off_t)(punch_len * GRAN));
+#endif
     pthread_mutex_lock(&g_arena_mu);
     arena_put_free_locked(punch_st, punch_len);
     pthread_mutex_unlock(&g_arena_mu);
@@ -344,9 +385,19 @@ uint64_t w64_vmem_live;
 static vreg_t *g_vregs;
 static pthread_mutex_t g_vmu = PTHREAD_MUTEX_INITIALIZER;
 
+#ifdef __APPLE__
+extern void mew_boot_log(const char *fmt, ...);
+#endif
 static void VirtualAlloc_(CPU *c)
 {
-    uint64_t addr = A(0), size = (A(1) + 0xFFF) & ~0xFFFull;
+    uint64_t addr = A(0);
+#ifdef __APPLE__
+    uint64_t size = (A(1) + 0x3FFF) & ~0x3FFFull;
+    /* iOS has a ~64 GB user VA ceiling; cap huge sparse MEM_RESERVE-only (0x2000) arenas */
+    if (AU(2) == 0x2000 && size > (128ull << 20)) size = (128ull << 20);
+#else
+    uint64_t size = (A(1) + 0xFFF) & ~0xFFFull;
+#endif
     uint32_t type = AU(2);
     if (addr) {
         /* commit inside an existing reservation: already readable/writable */
@@ -357,8 +408,21 @@ static void VirtualAlloc_(CPU *c)
     }
     if (!(type & 0x3000)) RET(0);
     alloclog(c, "VirtualAlloc", (size_t)size);
-    void *p = mmap(addr ? (void *)(uintptr_t)addr : NULL, size, PROT_READ | PROT_WRITE,
+    void *hint = addr ? (void *)(uintptr_t)(addr & ~0x3FFFull) : NULL;
+    void *p = mmap(hint, size, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | (addr ? MAP_FIXED_NOREPLACE : 0), -1, 0);
+#ifdef __APPLE__
+    if (p == MAP_FAILED && hint != NULL) {
+        p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    }
+    if (p == MAP_FAILED) {
+        mew_boot_log("[vmem] VirtualAlloc FAILED addr=%#llx size=%llu type=%#x errno=%d (%s)",
+            (unsigned long long)addr, (unsigned long long)size, type, errno, strerror(errno));
+    } else if (size >= (1u << 20)) {
+        mew_boot_log("[vmem] VirtualAlloc OK addr=%#llx -> %p size=%llu MB",
+            (unsigned long long)addr, p, (unsigned long long)(size >> 20));
+    }
+#endif
     if (p == MAP_FAILED) { w64_set_last_error(ERROR_NOT_ENOUGH_MEMORY); RET(0); }
     vreg_t *r = malloc(sizeof *r);
     r->base = (uint64_t)(uintptr_t)p; r->size = size;
@@ -711,7 +775,19 @@ static uint32_t wait_objs(int n, const uint64_t *hs, int all, uint32_t ms)
     pthread_mutex_unlock(&g_wmu);
     return WAIT_TIMEOUT;
 }
-static void WaitForSingleObject_(CPU *c) { uint64_t h = A(0); RET(wait_objs(1, &h, 0, AU(1))); }
+#ifdef __APPLE__
+extern void mew_boot_log(const char *fmt, ...);
+#endif
+static void WaitForSingleObject_(CPU *c) {
+    uint64_t h = A(0); uint32_t ms = AU(1);
+#ifdef __APPLE__
+    wobj_t *wo = wobj(h);
+#endif
+    uint32_t r = wait_objs(1, &h, 0, ms);
+#ifdef __APPLE__
+#endif
+    RET(r);
+}
 static void WaitForSingleObjectEx_(CPU *c) { uint64_t h = A(0); RET(wait_objs(1, &h, 0, AU(1))); }
 static void WaitForMultipleObjects_(CPU *c)
 {
@@ -764,7 +840,13 @@ static void *thread_main(void *arg)
     w64_preset_tid = t->tid;
     CPU *c = w64_cpu();          /* guest stack, TEB, TLS, DLL_THREAD_ATTACH callbacks */
     if (!setjmp(t->exit_jb)) {
-        uint64_t r = w64_call(c, t->start, 1, t->param);
+    #ifdef __APPLE__
+    mew_boot_log("[thread] worker tid=%llu enter start=%#llx", (unsigned long long)t->tid, (unsigned long long)t->start);
+#endif
+    uint64_t r = w64_call(c, t->start, 1, t->param);
+#ifdef __APPLE__
+    mew_boot_log("[thread] worker tid=%llu exit r=%#llx", (unsigned long long)t->tid, (unsigned long long)r);
+#endif
         t->exit_code = (uint32_t)r;
     }
     fls_run_callbacks(c);
@@ -788,7 +870,7 @@ static void CreateThread_(CPU *c)
     uint64_t h = w64_handle_new(H_THREAD, t->obj);
     pthread_attr_t at;
     pthread_attr_init(&at);
-    pthread_attr_setstacksize(&at, 64u << 20);      /* lifted frames live on the host stack */
+    pthread_attr_setstacksize(&at, 8u << 20);      /* lifted frames live on the host stack */
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
     if (pthread_create(&t->obj->th, &at, thread_main, t)) { w64_handle_close(h); RET(0); }
     if (A(5)) wr32(A(5), (uint32_t)t->tid);
@@ -899,7 +981,7 @@ static void SubmitThreadpoolWork_(CPU *c)
     pthread_mutex_lock(&w->m); w->pending++; pthread_mutex_unlock(&w->m);
     pthread_t th; pthread_attr_t at;
     pthread_attr_init(&at);
-    pthread_attr_setstacksize(&at, 64u << 20);
+    pthread_attr_setstacksize(&at, 8u << 20);
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
     pthread_create(&th, &at, tp_main, w);
     RETV();

@@ -1,33 +1,32 @@
-# game-derived or bulky: never commit
-ref/
-gen/
-gen.new/
-gen.old/
+# Build artifacts & Xcode outputs
 build/
-jit/target/
-work/
 out/
-*.exe
-*.dll
-*.gpak
-*.so
-*.apk
+*.ipa
+*.xcarchive
+*.dSYM/
 *.o
-*.oxx
-# third-party sources are fetched (see README), not vendored
+*.a
+*.dylib
+xcuserdata/
+*.xcuserstate
+
+# Game binaries & copyrighted assets (NEVER commit game files)
+ref/
+game/
+game_files/
+save_data/
+*.exe
+*.gpak
+*.swf
+*.dll
+
+# Logs & macOS metadata
+*.log
+.DS_Store
+
+# Statically recompiled game C sources (generated locally from Mewgenics.exe)
+gen/
+
+# Downloaded third-party archives & unpacked SDL3
 third_party/dl/
 third_party/SDL3-*/
-third_party/glslang-*/
-third_party/SPIRV-Cross-*/
-third_party/miniz/
-third_party/stb/
-# android build outputs
-android/.gradle/
-android/app/build/
-android/build/
-android/local.properties
-android/app/src/main/jniLibs/
-third_party/pcrecomp/
-tools/local.env
-*.jks
-*.keystore

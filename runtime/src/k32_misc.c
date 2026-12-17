@@ -265,7 +265,7 @@ static void GetNativeSystemInfo_(CPU *c) { sysinfo(AP(0)); RETV(); }
 static void GlobalMemoryStatusEx_(CPU *c)
 {
     uint8_t *b = AP(0);
-    long pages = sysconf(_SC_PHYS_PAGES), avail = sysconf(_SC_AVPHYS_PAGES), ps = sysconf(_SC_PAGESIZE);
+    long pages = sysconf(_SC_PHYS_PAGES), avail = (sysconf(_SC_PHYS_PAGES) / 2), ps = sysconf(_SC_PAGESIZE);
     uint64_t tot = (uint64_t)pages * (uint64_t)ps, av = (uint64_t)avail * (uint64_t)ps;
     uint32_t load = tot ? (uint32_t)(100 - av * 100 / tot) : 50;
     memcpy(b + 4, &load, 4);

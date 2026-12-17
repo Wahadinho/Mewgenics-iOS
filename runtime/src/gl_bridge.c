@@ -243,7 +243,7 @@ static void SDL_GL_SwapWindow_(CPU *c)
 static const char *g_gl11[] = {
     "glDisable", "glCopyTexSubImage2D", "glGetIntegerv", "glStencilMask", "glClearColor", "glClear", "glLineWidth",
     "glPointSize", "glTexParameteri", "glBindTexture", "glDeleteTextures", "glEnable", "glPixelStorei", "glTexImage2D",
-    "glViewport", "glBlendFunc", "glDrawArrays", "glPolygonMode", "glColorMask", "glDepthMask", "glStencilFunc",
+    "glViewport", "glBlendFunc", "glDrawArrays", "glColorMask", "glDepthMask", "glStencilFunc",
     "glStencilOp", "glScissor", "glGenTextures", NULL
 };
 static w64_export_t g_gl_exports[64];
@@ -263,7 +263,7 @@ static const w64_export_t gl_manual[] = {
 
 
 
-__attribute__((constructor)) static void gl_bridge_init(void)
+__attribute__((constructor(101))) static void gl_bridge_init(void)
 {
     w64_register(gl_manual);
     int k = 0;

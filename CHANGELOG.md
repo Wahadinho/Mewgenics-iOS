@@ -1,119 +1,19 @@
 # Changelog
 
-## 0.3.7 — 2026-12-10
-- **Qualcomm Adreno Battle-Turn TBO Stall Fix (Issue #12):**
-  - `runtime/src/gl_es.c`: Restricted the `v0.3.5`/`v0.3.6` `glBufferData(GL_TEXTURE_BUFFER, ...)` → `glTexBuffer` re-attach workaround strictly to ARM Mali GPUs (or drivers that reject initial `glTexBuffer` with `0x501`/`0x502`).
-  - On Qualcomm Adreno (e.g. Adreno 840 / Snapdragon 8 Elite, Adreno 7xx/6xx), `glBufferData` on `GL_TEXTURE_BUFFER` now passes straight through without invalidating the TBO descriptor or triggering driver flushes on every turn-overlay update, while preserving 100% of the Mali-G52/G57 fix (#9).
+## v1.0.0 — Initial iOS & iPadOS Release (2026-12-17)
 
-## 0.3.6 — 2026-12-10
-- **Mali-G52/G57 Per-Texture-Unit TBO Tracking Fix (Issue #9):**
-  - `runtime/src/gl_es.c`: Tracked `glActiveTexture` (`GL_TEXTURE0..31`) and replaced the single global `g_bound_tbo_tex` scalar with a per-unit `g_bound_tbo_tex[32]` array.
-  - Fixes a `v0.3.5` regression where `es_glBufferData(GL_TEXTURE_BUFFER, ...)` restored a TBO handle from a *different* texture unit onto the currently active texture unit, causing intermittent screen glitches and lighting shifts during gameplay on Mali-G52.
-  - Also records TBO links before the `texbuf_is_seen` fast-path return in `es_glTexBuffer` so re-bound TBO buffers stay tracked with zero `glGetError()` overhead.
+### Added
+- **Native iOS & iPadOS Port:** Full 60 FPS gameplay via SDL3 and ANGLE (OpenGL ES 3.0 over Metal).
+- **Automatic Jetsam Memory Detector (`ios/ios_main.m`):** Uses `os_proc_available_memory()` at startup to automatically toggle `W64_LOWMEM` (flash-file arena) and scale `texture_scale_big` (`0.25` for < 5 GB Jetsam, `0.5` for 5–7 GB, `1.0` for 7 GB+).
+- **Native Multi-Touch Controls:** 1-finger tap (Left Click), 2-finger tap (Right Click), 3-finger tap (Middle Click / Tactical View).
+- **Resilient iOS Audio (`AVAudioSession`):** Activates `AVAudioSessionCategoryPlayback` at startup and on `sceneDidBecomeActive`.
+- **Automated Build Script (`scripts/build_ios.sh`):** One-command unsigned Release build, `Info.plist` bundle ID verification, and Lite `.ipa` packaging.
 
-## 0.3.2 — 2026-12-09
-- **Mali-G57 / Valhall `glTexBuffer` regression fix & Steam `1.1` shader hardening:**
-  - `runtime/src/gl_es.c`: `glTexBuffer{,ARB,EXT,OES}` and `glTexBufferRange{,EXT,OES}` now execute
-    directly first (matching `v0.3.0` behavior on drivers such as Mali-G57 MC2 where pre-binding
-    `GL_TEXTURE_BUFFER` could corrupt `bitmap_atlas_info`); only if the driver rejects an unbound
-    handle with `GL_INVALID_OPERATION` (`0x502`) and `!glIsBuffer(buf)` is the buffer materialized
-    via `GL_ARRAY_BUFFER` (`0x8892`) and retried once with diagnostic logging.
-  - `runtime/src/glsl_xlate.cpp`: Generalized `rewrite_for_mali()` to split **all** `mat2x4`
-    inter-stage varyings (in any `struct` or standalone `in`/`out`) into plain `vec4` pairs and log
-    a warning if any `mat2x4` varying remains in emitted ESSL — protecting against Steam `1.1`+
-    shader changes on ARM Mali Valhall GPUs.
-- **1-Tap Export Log (GitHub) via Android SAF:**
-  - Added **Export Log (GitHub)** / **Log für GitHub exportieren** (`ACTION_CREATE_DOCUMENT`) with
-    a diagnostic header (APK/mode, device/ABI, render resolution, active GLES renderer) and
-    teardown-spam filtering, localized in English and German.
-
-## 0.3.1 — 2026-12-05
-- **Mali `glTexBuffer` fix (Issues #3 & #7, credit: `LukeValen`):**
-  - OpenGL ES 3.2 on ARM Mali strictly rejects `glTexBuffer` / `glTexBufferRange` with
-    `GL_INVALID_OPERATION` when passed a bare `glGenBuffers()` handle that has never been bound
-    with `glBindBuffer(GL_TEXTURE_BUFFER, buf)` yet (desktop GL accepts it).
-  - `runtime/src/gl_es.c` now intercepts `glTexBuffer{,ARB,EXT,OES}` and
-    `glTexBufferRange{,EXT,OES}` and materializes any unbound buffer object via `glBindBuffer`
-    first, restoring full texture-buffer rendering on Mali GPUs alongside the `0.2.4` shader fixes.
-- **Full English + German Launcher Localization (Issue #7):**
-  - Added Android string resources in English (default, `res/values/strings.xml`) and German
-    (`res/values-de/strings.xml`) across `Launcher`, `GameImporter`, and `SaveManager` so the app
-    automatically matches the device language.
-  - Added a one-tap **Clear JIT cache** button in the Lazy JIT launcher.
-
-## 0.3.0 — 2026-12-04
-- **Clean-Room On-Device Cranelift ARM64 Lazy JIT (`--lazy` / `W64_LAZY_JIT=1`):**
-  - Added a clean-room Rust `jit/` crate (`iced-x86 1.22` + `cranelift-codegen 0.138`) that decodes
-    and JIT-compiles functions directly from the user's own `Mewgenics.exe` on-device to native
-    ARM64 machine code — **zero lifted game code** in the APK (`libmain.so` shrinks from ~78 MB to
-    ~12 MB, allowing clean-room APK distribution with zero copyrighted game bytes).
-  - **Dynamic Win64 PE Import Binding:** Resolves all 456 PE imports at load time directly from
-    `Mewgenics.exe`'s Import Directory (`DataDirectory[1]`), removing the single-SHA-256 build lock
-    so any Win64 Steam update of `Mewgenics.exe` can run.
-  - **Persistent ASLR-safe On-Device Code Cache:** Compiled functions are cached in
-    `user/jit_cache/mewjit-v1-aarch64-<sha16>.bin` and reloaded across restarts in ~200 ms
-    (7,578 cached functions reloaded in 191 ms on Galaxy Tab S8 Ultra; 100–120 FPS).
-  - **Mega-Function Chunking & C++ EH Support:** Functions > 1,024 instructions (such as 256 KB C++
-    static initializers) are cleanly chunked with lazy `SE_TAIL_PENDING` transitions while preserving
-    Win64 `.pdata` C++ exception-handling landing pads across chunks.
-  - **Hot Host Overrides Preserved:** `stb_dxt` and `miniz` native C overrides remain active on
-    matching Steam builds via `w64_jit_skip_va`.
-  - **Launcher UI:** Displays `Clean-Room Lazy JIT für Android (v0.3.0)` and live on-device
-    `JIT-Cache` size; validates any Win64 PE32+ `Mewgenics.exe` on import.
-  - **Expert AOT Mode Intact:** Classic static C recompilation (`tools/build.sh /game/Mewgenics.exe`)
-    continues to work unchanged alongside `--lazy`.
-
-## 0.2.4 — 2026-12-04
-- **SteamFriends018 crash fix (Issue #5):** Fixed an off-by-one in the `ISteamFriends` vtable stub
-  where `GetFriendCount` (`#2`) returned `1` instead of `0` and `GetFriendPersonaName` (`#6`)
-  returned `NULL`, causing a reproducible null-pointer `SIGSEGV` once the game queries Steam
-  friends.
-- **Mali-G615 / Dimensity 8300 white-screen fix (Issues #2 & #3):** Split `mat2x4 color_xform`
-  inside `struct vertex` into two `vec4` varyings and enabled SPIRV-Cross I/O block flattening
-  (`force_flattened_io_blocks`) so no `struct` or non-square matrix varyings cross the VS→FS
-  boundary on ARM Mali Valhall drivers; also guarded `log2(0)` in `mip_level()`.
-- **Clean `:game` process isolation & crash diagnostics (Issue #6):** `MewActivity` now runs in its
-  own `:game` process and always terminates cleanly on exit so relaunching never collides with a
-  stale `0x140000000` mapping; if the game exits unexpectedly, the launcher now shows a clear note
-  pointing to `user/runtime.log` instead of looking like missing game files.
-
-## 0.2.3 — 2026-12-02
-- **Caves crash fix (Mali / Dimensity & all OpenGL ES drivers):** `GL_RGBA16F` HDR framebuffers in
-  Caves were created with desktop-style `GL_UNSIGNED_BYTE` type, which OpenGL ES rejects with
-  `GL_INVALID_OPERATION` (`0x502`), leaving an incomplete FBO (`0x506`) that crashed Mali drivers
-  before battle. Float textures (`RGBA16F`, `RGBA32F`, `RGB16F`, `R/RG16F/32F`) and float
-  renderbuffers now use valid ES types/caps and MSAA sample clamping; `uniform sampler2D noise`
-  (renamed to `_noise` by SPIRV-Cross in Caves godrays & vignette shaders) is now resolved cleanly.
-- **Smoother rain & battles:** Eliminated per-blit `glGetIntegerv`/`glGetError` pipeline stalls on
-  non-MSAA framebuffers, added a 16 MB warm cache in the memfd arena to prevent `fallocate` +
-  page-fault stutter on transient particle/combat buffers, and added a 1280 px Performance render
-  preset alongside 1920 px Standard and Native resolution.
-- **PC Save Import & Export:** Import `.sav` files from Steam (`steamcampaign01..03.sav`) into any
-  slot right in the launcher (with automatic backup & `owner_steamid` alignment), plus export back
-  to PC.
-- **Easy Right-Click & Middle-Click (Tactical View):** Added a compact draggable/collapsible
-  floating `R` / `M` helper pill (tap `R` for one-shot right-click, long-press `R` to lock; tap `M`
-  to toggle middle-click / tactical view) plus 3-finger tap for middle-click and wider 2-finger
-  right-click timing.
-
-## 0.2.2 — 2026-11-24
-- DXT texture atlases are decoded to RGBA8 on every OpenGL ES driver. Drivers that expose S3TC
-  (Adreno 840, Galaxy Z Fold8) showed battles without floor and with broken scenery, because the
-  game allocates compressed atlases with `glTexImage3D`, which ES does not allow.
-
-## 0.2.1
-- "Save and Quit to Desktop" exits cleanly (two CRT atexit thunks were missing from the lift).
-- x87 control-word instructions of the CRT are handled.
-- Game data is also found in the app's OBB folder (`Android/obb/ch.plum.mewgenics/`).
-
-## 0.2.0
-- Renders at up to 1920 px width and lets the compositor scale (storage/inventory screens 22 → 60+
-  fps on a 2960×1848 tablet); launcher option for full resolution.
-- Reliable finger drags (cats, items, collars), first tap previews / second tap confirms.
-- Relaunching from the home screen returns to the running game.
-- Short-lived game threads free their memory.
-- Lifter: functions after `ret`/`int3` padding are found (fixed a crash in the first battle).
-
-## 0.1.0
-- First Android build: boot, menus, saves, map, first battle; low-memory profile and memfd arena so
-  the game stays under vendor memory limits; GLSL 150 → ESSL translation; DXT decode; touch → mouse.
+### Fixed
+- **Jetsam 4 GB OOM Crashes (`runtime/src/k32_sync.c`):** Added a 4 GB file-backed swap arena (`BIG_MIN = 128 KB`) with `MAP_FIXED` physical page reclamation (replacing ineffective Darwin `MADV_DONTNEED`) and reduced worker stack sizes.
+- **Virtual Address Space Exhaustion:** Capped `VirtualAlloc(..., MEM_RESERVE)` reservations to 128 MB chunks.
+- **Apple Clang Constructor Ordering:** Added explicit constructor priorities to `gl_es_init`.
+- **Black Ground Spell Bug (*Magic Missile* `0x502`/`0x506`):** Routed `t_glTexImage2D` in `runtime/src/gl_thunks.c` through `es_glTexImage2D` in `runtime/src/gl_es.c` so `GL_RGBA16F` (`0x881a`) FBO textures are properly translated to `GL_HALF_FLOAT` (`0x140B`).
+- **White Screen & ES 3.0 Compatibility:** Emulated `glDrawElementsBaseVertex`, enabled DXT-to-RGBA8 decoding on Apple GPUs, and removed the `GL_TEXTURE_MAX_LEVEL` hack.
+- **Audio Dropouts:** Fixed silent audio after *Continue Game* / app backgrounding via explicit `AVAudioSession` management.
+- **Xcode Linker Override:** Fixed `Ld` failure by using `OTHER_LDFLAGS=$(inherited) -framework AVFoundation`.

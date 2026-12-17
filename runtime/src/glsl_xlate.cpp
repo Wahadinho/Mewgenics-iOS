@@ -194,7 +194,11 @@ extern "C" char *w64_glsl_to_essl(const char *src_in, int gl_type, int es_versio
         if (st == EShLangFragment && r.stage_outputs.size() <= 1) strip(r.stage_outputs, true, false);
         spirv_cross::CompilerGLSL::Options o;
         o.es = true;
+#ifdef __APPLE__
+        o.version = 300;
+#else
         o.version = (uint32_t)es_version;
+#endif
         o.fragment.default_float_precision = spirv_cross::CompilerGLSL::Options::Highp;
         o.fragment.default_int_precision = spirv_cross::CompilerGLSL::Options::Highp;
         o.enable_420pack_extension = false;
@@ -202,6 +206,42 @@ extern "C" char *w64_glsl_to_essl(const char *src_in, int gl_type, int es_versio
         o.force_flattened_io_blocks = true;
         x.set_common_options(o);
         std::string out = x.compile();
+#ifdef __APPLE__
+        {
+            out = std::regex_replace(out, std::regex(R"(#extension\s+GL_EXT_texture_buffer\s*:\s*require\s*\n)"), "");
+            std::regex re_sb(R"(\bsamplerBuffer\s+([A-Za-z_]\w*))");
+            std::smatch sm;
+            std::vector<std::string> sb_names;
+            auto it = out.cbegin();
+            while (std::regex_search(it, out.cend(), sm, re_sb)) {
+                sb_names.push_back(sm[1].str());
+                it = sm[0].second;
+            }
+            out = std::regex_replace(out, re_sb, "sampler2D $1");
+            for (const auto &nm : sb_names) {
+                std::string needle = "texelFetch(" + nm + ",";
+                size_t pos = 0;
+                while ((pos = out.find(needle, pos)) != std::string::npos) {
+                    size_t expr_start = pos + needle.size();
+                    int depth = 1;
+                    size_t p = expr_start;
+                    while (p < out.size() && depth > 0) {
+                        if (out[p] == '(') depth++;
+                        else if (out[p] == ')') depth--;
+                        p++;
+                    }
+                    if (depth == 0) {
+                        std::string expr = out.substr(expr_start, (p - 1) - expr_start);
+                        std::string repl = "texelFetch(" + nm + ", ivec2((" + expr + ") & 1023, (" + expr + ") >> 10), 0)";
+                        out.replace(pos, p - pos, repl);
+                        pos += repl.size();
+                    } else {
+                        pos = expr_start;
+                    }
+                }
+            }
+        }
+#endif
         {
             const char *vdir = (st == EShLangFragment) ? "in" : "out";
             std::regex re_rem(std::string(R"((^|[\n;{]\s*)(?:(?:flat|smooth|noperspective|centroid|highp|mediump|lowp)\s+)*)")

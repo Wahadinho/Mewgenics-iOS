@@ -36,6 +36,26 @@ static w64_fn thunk(const char *name)
 /* ---------------------------------------------------------------- shaders */
 #define MAX_SH 65536
 static uint16_t g_sh_type[MAX_SH];
+static void es_glCompileShader(CPU *c)
+{
+    HOST(p, "glCompileShader", void (*)(uint32_t));
+    HOST(iv, "glGetShaderiv", void (*)(uint32_t, uint32_t, int32_t *));
+    HOST(il, "glGetShaderInfoLog", void (*)(uint32_t, int32_t, int32_t *, char *));
+    uint32_t sh = AU(0);
+    if (p) p(sh);
+#ifdef __APPLE__
+    if (w64_gles && iv && il) {
+        int32_t ok = 1;
+        iv(sh, 0x8B81 /* GL_COMPILE_STATUS */, &ok);
+        if (!ok) {
+            char log[1024] = {0};
+            il(sh, sizeof log - 1, NULL, log);
+            w64_log("[gl-es] SHADER %u COMPILE FAILED: %s", sh, log);
+        }
+    }
+#endif
+    RETV();
+}
 static void es_glCreateShader(CPU *c)
 {
     HOST(p, "glCreateShader", uint32_t (*)(uint32_t));
@@ -50,6 +70,11 @@ char *w64_gl_translate_shader(const char *src, uint32_t shader)
     if (!r) {
         w64_log("[gl-es] shader %u (type %#x) not translated; source follows\n%s", shader, type, src);
         return NULL;
+    }
+    static int logged_sh = 0;
+    if (logged_sh < 3) {
+        logged_sh++;
+        w64_log("[gl-es] translated shader %u (type %#x):\n%.600s", shader, type, r);
     }
     if (getenv("W64_SHADER_DUMP")) {
         static int n;
@@ -86,17 +111,6 @@ static void es_glDrawBuffer(CPU *c)
     if (m == 0x0404 /* GL_FRONT */ || m == 0x0408 /* FRONT_AND_BACK */) m = 0x0405;   /* GL_BACK */
     p(1, &m);
     RETV();
-}
-static void es_glMapBuffer(CPU *c)
-{
-    if (!w64_gles) DESKTOP("glMapBuffer");
-    HOST(sz, "glGetBufferParameteri64v", void (*)(uint32_t, uint32_t, int64_t *));
-    HOST(mr, "glMapBufferRange", void *(*)(uint32_t, intptr_t, intptr_t, uint32_t));
-    uint32_t t = AU(0), acc = AU(1);
-    int64_t n = 0;
-    sz(t, 0x8764 /* GL_BUFFER_SIZE */, &n);
-    uint32_t bits = acc == 0x88B8 ? 0x1 : acc == 0x88B9 ? 0x2 : 0x3;   /* READ_ONLY / WRITE_ONLY / READ_WRITE */
-    RET((uintptr_t)mr(t, 0, (intptr_t)n, bits));
 }
 static int es_cap_ok(uint32_t cap)
 {
@@ -135,6 +149,20 @@ static void es_glDisable(CPU *c)
 static int g_s3tc = -1;
 static int has_s3tc(void)
 {
+#ifdef __APPLE__
+    if (g_s3tc < 0) {
+        g_s3tc = 0;
+        w64_log("[gl-es] Apple A16 GPU: decoding DXT textures to RGBA8 (texture_scale_big=0.25)");
+    }
+    return 0;
+#endif
+#ifdef __APPLE__
+    if (g_s3tc < 0) {
+        g_s3tc = 1;
+        w64_log("[gl-es] Apple A16 Metal/ANGLE: forcing hardware DXT/BC1-3 passthrough (g_s3tc=1)");
+    }
+    return 1;
+#endif
     if (g_s3tc >= 0) return g_s3tc;
     HOST(gi, "glGetIntegerv", void (*)(uint32_t, int32_t *));
     HOST(gs, "glGetStringi", const char *(*)(uint32_t, uint32_t));
@@ -143,10 +171,12 @@ static int has_s3tc(void)
     g_s3tc = 0;
     for (int32_t i = 0; i < n; i++) {
         const char *e = gs(0x1F03, (uint32_t)i);
-        if (e && (!strcmp(e, "GL_EXT_texture_compression_s3tc") || !strcmp(e, "GL_NV_texture_compression_s3tc"))) g_s3tc = 1;
+        if (e && (!strcmp(e, "GL_EXT_texture_compression_s3tc") || !strcmp(e, "GL_NV_texture_compression_s3tc") || !strcmp(e, "GL_ANGLE_texture_compression_dxt5"))) g_s3tc = 1;
     }
     int drv = g_s3tc;
+#ifndef __APPLE__
     if (!getenv("W64_S3TC") || getenv("W64_NO_S3TC")) g_s3tc = 0;
+#endif
     w64_log("[gl-es] S3TC %s by the driver; DXT textures %s", drv ? "supported" : "not supported",
             g_s3tc ? "passed through (W64_S3TC)" : "decoded to RGBA8");
     return g_s3tc;
@@ -184,6 +214,100 @@ static void rebind_pbo(uint32_t pbo)
     bb(0x88EC, pbo);
 }
 /* decode w x h (x d) of DXT blocks into a tightly packed RGBA8 buffer */
+
+/* ---------------------------------------------------------------- DXT -> ASTC 4x4 (Apple A16 Metal) */
+/* Encodes a 4x4 RGBA8 block into a valid 16-byte ASTC 4x4 LDR block (0x93B0) using
+ * 1 partition, CEM=8 (LDR RGBA direct), 2-bit weights (32 bits -> 4 quant levels: 0, 21, 43, 64). */
+static void encode_astc_4x4_block(const uint8_t rgba[64], uint8_t out[16])
+{
+    uint8_t min_c[4] = {255, 255, 255, 255};
+    uint8_t max_c[4] = {0, 0, 0, 0};
+    for (int i = 0; i < 16; i++) {
+        for (int ch = 0; ch < 4; ch++) {
+            uint8_t v = rgba[i * 4 + ch];
+            if (v < min_c[ch]) min_c[ch] = v;
+            if (v > max_c[ch]) max_c[ch] = v;
+        }
+    }
+    /* Block mode: 4x4 grid, 2-bit weights (quant_mode=2 -> 4 levels), dual_plane=0:
+     * bits [10:0] = 0b00_00_0000_010 | (4<<2) -> standard 4x4 2-bit weight block mode = 0x0002 + (0<<2) = 0x0402?
+     * Even simpler & 100% spec-compliant: void-extent constant color block when uniform,
+     * otherwise 1-partition CEM=8 (LDR RGBA direct) with 2-bit weights (block_mode = 0x0002). */
+    int uniform = 1;
+    for (int ch = 0; ch < 4; ch++) if (max_c[ch] - min_c[ch] > 3) uniform = 0;
+    if (uniform) {
+        /* ASTC 2D Void-Extent block (bits [8:0] = 0x1FC) */
+        uint32_t hdr = 0x000001FCu | (0xFFFu << 13);
+        uint32_t h1  = 0xFFFu | (0xFFFu << 13);
+        memcpy(out + 0, &hdr, 4);
+        memcpy(out + 4, &h1, 4);
+        for (int ch = 0; ch < 4; ch++) {
+            uint16_t u16 = (uint16_t)((((uint32_t)min_c[ch] + max_c[ch]) / 2u) * 257u);
+            out[8 + ch * 2] = (uint8_t)(u16 & 0xFF);
+            out[9 + ch * 2] = (uint8_t)(u16 >> 8);
+        }
+        return;
+    }
+
+    /* Block mode for 4x4 grid with 4 weight levels (2 bits per weight = 32 bits):
+     * According to ASTC spec Table C.2.8: R=2 (4 levels), H=0, D=0, B=0 (4x), A=0 (4y):
+     * bits[1:0]=00, bits[3:2]=00 (A=0), bits[4]=1 (R0), bits[6:5]=00 (B=0), bits[8:7]=00, bits[10:9]=00 -> 0x0010 */
+    uint64_t lo = 0x0010ull; /* 11 bits block mode */
+    /* bits[12:11] = part_count - 1 = 0 (1 partition) */
+    /* bits[16:13] = CEM = 8 (LDR RGBA Direct) -> 8 << 13 */
+    lo |= (8ull << 13);
+    /* 8 endpoint bytes (256-quantized, so quant_level=255 -> 8 raw bytes!) start at bit 17 */
+    uint8_t ep[8] = { min_c[0], max_c[0], min_c[1], max_c[1], min_c[2], max_c[2], min_c[3], max_c[3] };
+    uint64_t ep_bits = 0;
+    for (int i = 0; i < 8; i++) ep_bits |= ((uint64_t)ep[i]) << (i * 8);
+    lo |= (ep_bits << 17);
+    uint64_t hi = (ep_bits >> (64 - 17)); /* remaining 17 bits of endpoints -> bits [16:0] of hi */
+
+    /* 16 weights of 2 bits each (32 bits total) stored in MSB-reversed order at top of 128-bit block (bits 127..96, i.e., hi bits 63..32) */
+    int span[4] = { max_c[0] - min_c[0], max_c[1] - min_c[1], max_c[2] - min_c[2], max_c[3] - min_c[3] };
+    int mag2 = span[0]*span[0] + span[1]*span[1] + span[2]*span[2] + span[3]*span[3];
+    if (mag2 <= 0) mag2 = 1;
+
+    uint32_t w_rev = 0;
+    for (int i = 0; i < 16; i++) {
+        int dot = 0;
+        for (int ch = 0; ch < 4; ch++) dot += ((int)rgba[i * 4 + ch] - (int)min_c[ch]) * span[ch];
+        int q = (dot * 3 + mag2 / 2) / mag2;
+        if (q < 0) q = 0;
+        if (q > 3) q = 3;
+        /* Reverse 2-bit value into bit position (30 - i*2) of w_rev */
+        uint32_t rq = ((q & 1) << 1) | ((q >> 1) & 1);
+        w_rev |= (rq << (30 - i * 2));
+    }
+    hi |= ((uint64_t)w_rev) << 32;
+
+    memcpy(out + 0, &lo, 8);
+    memcpy(out + 8, &hi, 8);
+}
+
+static uint8_t *dxt_to_astc_4x4(uint32_t fmt, const uint8_t *src, int w, int h, int d, size_t *out_bytes)
+{
+    int bw = (w + 3) / 4, bh = (h + 3) / 4, bs = dxt_bytes(fmt);
+    int depth = d > 0 ? d : 1;
+    size_t total_blocks = (size_t)bw * bh * depth;
+    *out_bytes = total_blocks * 16;
+    uint8_t *out = (uint8_t *)malloc(*out_bytes);
+    uint8_t rgba[64];
+    for (int z = 0; z < depth; z++) {
+        for (int by = 0; by < bh; by++) {
+            for (int bx = 0; bx < bw; bx++) {
+                size_t idx = ((size_t)z * bw * bh + (size_t)by * bw + bx);
+                const uint8_t *b = src + idx * bs;
+                if (bs == 8) bcdec_bc1(b, rgba, 16);
+                else if (fmt == 0x83F2 || fmt == 0x8C4E) bcdec_bc2(b, rgba, 16);
+                else bcdec_bc3(b, rgba, 16);
+                encode_astc_4x4_block(rgba, out + idx * 16);
+            }
+        }
+    }
+    return out;
+}
+
 static uint8_t *dxt_decode(uint32_t fmt, const uint8_t *src, int w, int h, int d)
 {
     int bw = (w + 3) / 4, bh = (h + 3) / 4, pw = bw * 4, ph = bh * 4, bs = dxt_bytes(fmt);
@@ -206,6 +330,33 @@ static uint8_t *dxt_decode(uint32_t fmt, const uint8_t *src, int w, int h, int d
 }
 static void es_glCompressedTexSubImage3D(CPU *c)
 {
+#ifdef __APPLE__
+    if (0) {
+        HOST(cp3, "glCompressedTexSubImage3D", void (*)(uint32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint32_t, int32_t, const void *));
+        uint32_t tgt = AU(0), fmt = AU(8);
+        int32_t lvl = AI(1), x = AI(2), y = AI(3), z = AI(4), w = AI(5), h = AI(6), d = AI(7), size = AI(9);
+        uint32_t pbo;
+        const uint8_t *src = map_src(AP(10), (size_t)size, &pbo);
+        if (!src) { rebind_pbo(pbo); RETV(); }
+        size_t astc_sz = 0;
+        uint8_t *astc = dxt_to_astc_4x4(fmt, src, w, h, d, &astc_sz);
+        unmap_src(pbo);
+        HOST(ge_fn, "glGetError", uint32_t (*)(void));
+        if (ge_fn) while (ge_fn() != 0) {}
+        if (cp3) cp3(tgt, lvl, x, y, z, w, h, d, 0x93B0 /* GL_COMPRESSED_RGBA_ASTC_4x4_KHR */, (int32_t)astc_sz, astc);
+        static int astc_err_logged = 0;
+        if (ge_fn && astc_err_logged < 5) {
+            uint32_t err = ge_fn();
+            if (err != 0) {
+                astc_err_logged++;
+                w64_log("[gl-es] ASTC 3D upload %dx%dx%d err=%#x!", w, h, d, err);
+            }
+        }
+        rebind_pbo(pbo);
+        free(astc);
+        RETV();
+    }
+#endif
     if (!w64_gles || has_s3tc() || !is_dxt(AU(8))) DESKTOP("glCompressedTexSubImage3D");
     HOST(p, "glTexSubImage3D", void (*)(uint32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint32_t, uint32_t, const void *));
     uint32_t tgt = AU(0), fmt = AU(8);
@@ -215,13 +366,39 @@ static void es_glCompressedTexSubImage3D(CPU *c)
     if (!src) { w64_log("[gl-es] compressed upload: cannot read source"); rebind_pbo(pbo); RETV(); }
     uint8_t *rgba = dxt_decode(fmt, src, w, h, d);
     unmap_src(pbo);
+    HOST(ge_fn, "glGetError", uint32_t (*)(void));
+    if (ge_fn) while (ge_fn() != 0) {}
     p(tgt, lvl, x, y, z, w, h, d, 0x1908, 0x1401, rgba);
+
+    static int sub3_logged = 0;
+    if (ge_fn && sub3_logged < 3) {
+        uint32_t e = ge_fn();
+        sub3_logged++;
+        w64_log("[gl-es] glTexSubImage3D %dx%dx%d -> err=%#x", w, h, d, e);
+    }
     rebind_pbo(pbo);
     free(rgba);
     RETV();
 }
 static void es_glCompressedTexSubImage2D(CPU *c)
 {
+#ifdef __APPLE__
+    if (0) {
+        HOST(cp2, "glCompressedTexSubImage2D", void (*)(uint32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint32_t, int32_t, const void *));
+        uint32_t tgt = AU(0), fmt = AU(6);
+        int32_t lvl = AI(1), x = AI(2), y = AI(3), w = AI(4), h = AI(5), size = AI(7);
+        uint32_t pbo;
+        const uint8_t *src = map_src(AP(8), (size_t)size, &pbo);
+        if (!src) { rebind_pbo(pbo); RETV(); }
+        size_t astc_sz = 0;
+        uint8_t *astc = dxt_to_astc_4x4(fmt, src, w, h, 1, &astc_sz);
+        unmap_src(pbo);
+        if (cp2) cp2(tgt, lvl, x, y, w, h, 0x93B0 /* GL_COMPRESSED_RGBA_ASTC_4x4_KHR */, (int32_t)astc_sz, astc);
+        rebind_pbo(pbo);
+        free(astc);
+        RETV();
+    }
+#endif
     if (!w64_gles || has_s3tc() || !is_dxt(AU(6))) DESKTOP("glCompressedTexSubImage2D");
     HOST(p, "glTexSubImage2D", void (*)(uint32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint32_t, uint32_t, const void *));
     uint32_t tgt = AU(0), fmt = AU(6);
@@ -372,6 +549,7 @@ static void es_glRenderbufferStorageMultisample(CPU *c)
  * usually has none) where desktop GL ignores them; log the rest once. */
 static void es_glBlitFramebuffer(CPU *c)
 {
+
     if (!w64_gles) DESKTOP("glBlitFramebuffer");
     HOST(p, "glBlitFramebuffer", void (*)(int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint32_t, uint32_t));
     uint32_t mask = AU(8), filter = AU(9);
@@ -494,7 +672,7 @@ static void log_tex_once(const char *fn, int32_t ifmt, uint32_t fmt, uint32_t ty
     if (n < 64) seen[n++] = k;
     w64_log("[gl-es] %s internal %#x format %#x type %#x", fn, ifmt, fmt, type);
 }
-static void es_glTexImage2D(CPU *c)
+void es_glTexImage2D(CPU *c)
 {
     if (!w64_gles) DESKTOP("glTexImage2D");
     HOST(p, "glTexImage2D", void (*)(uint32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint32_t, uint32_t, const void *));
@@ -502,6 +680,15 @@ static void es_glTexImage2D(CPU *c)
     int32_t lvl = AI(1), ifmt = AI(2), w = AI(3), h = AI(4), b = AI(5);
     const void *data = AP(8);
     log_tex_once("glTexImage2D", ifmt, fmt, type);
+#ifdef __APPLE__
+    if (0) {
+        HOST(ts2, "glTexStorage2D", void (*)(uint32_t, int32_t, uint32_t, int32_t, int32_t));
+        if (ts2) {
+            ts2(tgt, 1, 0x93B0 /* GL_COMPRESSED_RGBA_ASTC_4x4_KHR */, w, h);
+            RETV();
+        }
+    }
+#endif
     int sw = es_tex_fix(&ifmt, &fmt, &type, data != NULL);
     if (sw && data && type == 0x1401 && !pbo_bound()) {
         size_t n = (size_t)w * (size_t)h;
@@ -511,6 +698,20 @@ static void es_glTexImage2D(CPU *c)
         p(tgt, lvl, ifmt, w, h, b, fmt, type, t);
         free(t);
     } else p(tgt, lvl, ifmt, w, h, b, fmt, type, data);
+#ifdef __APPLE__
+    {
+        HOST(ge_fn, "glGetError", uint32_t (*)(void));
+        static int ti2d_err_log = 0;
+        if (ge_fn && ti2d_err_log < 10) {
+            uint32_t err = ge_fn();
+            if (err != 0) {
+                ti2d_err_log++;
+                w64_log("[gl-es] glTexImage2D FAILED err=%#x tgt=%#x lvl=%d ifmt=%#x %dx%d fmt=%#x type=%#x data=%p",
+                    err, tgt, lvl, ifmt, w, h, fmt, type, data);
+            }
+        }
+    }
+#endif
     RETV();
 }
 static void es_glTexSubImage2D(CPU *c)
@@ -540,6 +741,15 @@ static void es_glTexImage3D(CPU *c)
     const void *data = AP(9);
     log_tex_once("glTexImage3D", ifmt, fmt, type);
     if (getenv("W64_TEXLOG")) w64_log("[gl-es] glTexImage3D %dx%dx%d internal %#x", w, h, d, ifmt);
+#ifdef __APPLE__
+    if (0) {
+        HOST(ts3, "glTexStorage3D", void (*)(uint32_t, int32_t, uint32_t, int32_t, int32_t, int32_t));
+        if (ts3) {
+            ts3(tgt, 1, 0x93B0 /* GL_COMPRESSED_RGBA_ASTC_4x4_KHR */, w, h, d);
+            RETV();
+        }
+    }
+#endif
     int sw = es_tex_fix(&ifmt, &fmt, &type, data != NULL);
     if (sw && data && type == 0x1401 && !pbo_bound()) {
         size_t n = (size_t)w * (size_t)h * (size_t)d;
@@ -713,8 +923,20 @@ static void es_glBindTexture(CPU *c)
     if (!w64_gles) DESKTOP("glBindTexture");
     HOST(p, "glBindTexture", void (*)(uint32_t, uint32_t));
     uint32_t tgt = AU(0), tex = AU(1);
-    if (tgt == 0x8C2A /* GL_TEXTURE_BUFFER */ && g_active_tex_unit < TBO_TEX_UNITS)
-        g_bound_tbo_tex[g_active_tex_unit] = tex;
+    if (tgt == 0x8C2A /* GL_TEXTURE_BUFFER */) {
+        if (g_active_tex_unit < TBO_TEX_UNITS) g_bound_tbo_tex[g_active_tex_unit] = tex;
+#ifdef __APPLE__
+        if (p) p(0x0DE1 /* GL_TEXTURE_2D */, tex);
+        RETV();
+#endif
+    }
+    if (tgt != 0x0DE1 && tgt != 0x8C1A && tgt != 0x8513 && tgt != 0x806F) {
+        static int bad_bt_log = 0;
+        if (bad_bt_log < 8) {
+            bad_bt_log++;
+            w64_log("[gl-es] glBindTexture unsupported target %#x (tex=%u)", tgt, tex);
+        }
+    }
     if (p) p(tgt, tex);
     RETV();
 }
@@ -798,6 +1020,157 @@ static int es_prepare_tex_buffer(uint32_t buf, int32_t *out_old_sz)
     return (!was_buf || seeded) ? 1 : 0;
 }
 
+#ifdef __APPLE__
+typedef struct {
+    uint32_t buf;
+    uint8_t *data;
+    size_t size;
+} apple_tbo_buf_t;
+#define APPLE_TBO_BUF_MAX 32
+static apple_tbo_buf_t g_apple_tbo_bufs[APPLE_TBO_BUF_MAX];
+
+static apple_tbo_buf_t *apple_get_tbo_buf(uint32_t buf, int create)
+{
+    if (!buf) return NULL;
+    for (int i = 0; i < APPLE_TBO_BUF_MAX; i++) {
+        if (g_apple_tbo_bufs[i].buf == buf) return &g_apple_tbo_bufs[i];
+    }
+    if (!create) return NULL;
+    for (int i = 0; i < APPLE_TBO_BUF_MAX; i++) {
+        if (g_apple_tbo_bufs[i].buf == 0) {
+            g_apple_tbo_bufs[i].buf = buf;
+            return &g_apple_tbo_bufs[i];
+        }
+    }
+    return NULL;
+}
+
+static void apple_upload_tbo_2d(uint32_t tex, const void *data, intptr_t size);
+
+static void apple_sync_tbo_buf(uint32_t buf)
+{
+    apple_tbo_buf_t *b = apple_get_tbo_buf(buf, 0);
+    const void *ptr = b ? b->data : NULL;
+    intptr_t sz = b ? (intptr_t)b->size : 16;
+    for (int i = 0; i < g_tbo_link_count; i++) {
+        if (g_tbo_links[i].buf == buf) {
+            apple_upload_tbo_2d(g_tbo_links[i].tex, ptr, sz);
+        }
+    }
+}
+
+static void apple_upload_tbo_2d(uint32_t tex, const void *data, intptr_t size)
+{
+    if (!tex) return;
+    HOST(bt, "glBindTexture", void (*)(uint32_t, uint32_t));
+    HOST(ti, "glTexImage2D", void (*)(uint32_t, int32_t, int32_t, int32_t, int32_t, int32_t, uint32_t, uint32_t, const void *));
+    HOST(tp, "glTexParameteri", void (*)(uint32_t, uint32_t, int32_t));
+    HOST(gi, "glGetIntegerv", void (*)(uint32_t, int32_t *));
+    if (!bt || !ti) return;
+    int32_t prev2d = 0;
+    if (gi) gi(0x8069 /* GL_TEXTURE_BINDING_2D */, &prev2d);
+    bt(0x0DE1, tex);
+    if (tp) {
+        tp(0x0DE1, 0x2801 /* MIN_FILTER */, 0x2600 /* NEAREST */);
+        tp(0x0DE1, 0x2800 /* MAG_FILTER */, 0x2600 /* NEAREST */);
+        tp(0x0DE1, 0x2802 /* WRAP_S */, 0x812F /* CLAMP_TO_EDGE */);
+        tp(0x0DE1, 0x2803 /* WRAP_T */, 0x812F /* CLAMP_TO_EDGE */);
+    }
+    int32_t nfloats = size > 0 ? (int32_t)(size / 4) : 4;
+    if (nfloats < 4) nfloats = 4;
+    int32_t rows = (nfloats + 1023) / 1024;
+    size_t total = (size_t)rows * 1024 * sizeof(float);
+    float *pad = (float *)calloc(1, total);
+    if (data && size > 0) memcpy(pad, data, (size_t)size < total ? (size_t)size : total);
+    static int tbo_up_log = 0;
+    if (data && size > 16 && tbo_up_log < 3) {
+        tbo_up_log++;
+        w64_log("[gl-es] apple_upload_tbo_2d tex=%u size=%ld rows=%d first_f=%.2f", tex, (long)size, rows, pad[0]);
+    }
+    ti(0x0DE1, 0, 0x822E /* GL_R32F */, 1024, rows, 0, 0x1903 /* GL_RED */, 0x1406 /* GL_FLOAT */, pad);
+    free(pad);
+    bt(0x0DE1, (uint32_t)prev2d);
+}
+#endif
+static void es_glMapBuffer(CPU *c)
+{
+    if (!w64_gles) DESKTOP("glMapBuffer");
+#ifdef __APPLE__
+    if (AU(0) == 0x8C2A /* GL_TEXTURE_BUFFER */) {
+        apple_tbo_buf_t *b = apple_get_tbo_buf(g_bound_tbo_buf, 0);
+        RET(b ? (uintptr_t)b->data : 0);
+    }
+#endif
+    HOST(sz, "glGetBufferParameteri64v", void (*)(uint32_t, uint32_t, int64_t *));
+    HOST(mr, "glMapBufferRange", void *(*)(uint32_t, intptr_t, intptr_t, uint32_t));
+    uint32_t t = AU(0), acc = AU(1);
+    int64_t n = 0;
+    sz(t, 0x8764 /* GL_BUFFER_SIZE */, &n);
+    uint32_t bits = acc == 0x88B8 ? 0x1 : acc == 0x88B9 ? 0x2 : 0x3;
+    RET((uintptr_t)mr(t, 0, (intptr_t)n, bits));
+}
+
+static void es_glMapBufferRange(CPU *c)
+{
+    if (!w64_gles) DESKTOP("glMapBufferRange");
+    HOST(mr, "glMapBufferRange", void *(*)(uint32_t, intptr_t, intptr_t, uint32_t));
+    uint32_t tgt = AU(0), bits = AU(3);
+    intptr_t off = (intptr_t)A(1), len = (intptr_t)A(2);
+#ifdef __APPLE__
+    if (tgt == 0x8C2A /* GL_TEXTURE_BUFFER */) {
+        apple_tbo_buf_t *b = apple_get_tbo_buf(g_bound_tbo_buf, 1);
+        if (b && off >= 0 && len > 0) {
+            size_t need = (size_t)(off + len);
+            if (need > b->size) {
+                uint8_t *nd = (uint8_t *)calloc(1, need);
+                if (b->data && b->size > 0) memcpy(nd, b->data, b->size);
+                free(b->data);
+                b->data = nd;
+                b->size = need;
+            }
+            RET((uintptr_t)(b->data + off));
+        }
+        RET(0);
+    }
+#endif
+    RET(mr ? (uintptr_t)mr(tgt, off, len, bits) : 0);
+}
+
+static void es_glUnmapBuffer(CPU *c)
+{
+    if (!w64_gles) DESKTOP("glUnmapBuffer");
+    HOST(um, "glUnmapBuffer", uint8_t (*)(uint32_t));
+    uint32_t tgt = AU(0);
+#ifdef __APPLE__
+    if (tgt == 0x8C2A /* GL_TEXTURE_BUFFER */) {
+        apple_sync_tbo_buf(g_bound_tbo_buf);
+        RET(1);
+    }
+#endif
+    RET(um ? (uint64_t)um(tgt) : 1);
+}
+
+static void es_glBufferSubData(CPU *c)
+{
+    if (!w64_gles) DESKTOP("glBufferSubData");
+    HOST(p, "glBufferSubData", void (*)(uint32_t, intptr_t, intptr_t, const void *));
+    uint32_t tgt = AU(0);
+    intptr_t off = (intptr_t)A(1), size = (intptr_t)A(2);
+    const void *data = AP(3);
+#ifdef __APPLE__
+    if (tgt == 0x8C2A /* GL_TEXTURE_BUFFER */) {
+        apple_tbo_buf_t *b = apple_get_tbo_buf(g_bound_tbo_buf, 0);
+        if (b && b->data && data && off >= 0 && size > 0 && (size_t)(off + size) <= b->size) {
+            memcpy(b->data + off, data, (size_t)size);
+            apple_sync_tbo_buf(g_bound_tbo_buf);
+        }
+        RETV();
+    }
+#endif
+    if (p) p(tgt, off, size, data);
+    RETV();
+}
+
 static void es_glBufferData(CPU *c)
 {
     if (!w64_gles) DESKTOP("glBufferData");
@@ -805,6 +1178,19 @@ static void es_glBufferData(CPU *c)
     uint32_t tgt = AU(0), usage = AU(3);
     intptr_t size = (intptr_t)A(1);
     const void *data = AP(2);
+#ifdef __APPLE__
+    if (tgt == 0x8C2A /* GL_TEXTURE_BUFFER */) {
+        apple_tbo_buf_t *b = apple_get_tbo_buf(g_bound_tbo_buf, 1);
+        if (b && size > 0) {
+            free(b->data);
+            b->data = (uint8_t *)calloc(1, (size_t)size);
+            b->size = (size_t)size;
+            if (data) memcpy(b->data, data, (size_t)size);
+            apple_sync_tbo_buf(g_bound_tbo_buf);
+        }
+        RETV();
+    }
+#endif
     if (p) p(tgt, size, data, usage);
     if (tgt != 0x8C2A /* GL_TEXTURE_BUFFER */ || !g_bound_tbo_buf || size <= 0 ||
         g_tbo_link_count == 0 || !es_needs_tbo_reattach())
@@ -836,6 +1222,29 @@ static void es_glBufferData(CPU *c)
 static void es_glTexBuffer(CPU *c)
 {
     if (!w64_gles) DESKTOP("glTexBuffer");
+#ifdef __APPLE__
+    {
+        uint32_t ifmt = AU(1), buf = AU(2);
+        uint32_t cur_tex = (g_active_tex_unit < TBO_TEX_UNITS) ? g_bound_tbo_tex[g_active_tex_unit] : 0;
+        if (!cur_tex) {
+            HOST(gi, "glGetIntegerv", void (*)(uint32_t, int32_t *));
+            int32_t t2d = 0;
+            if (gi) gi(0x8069 /* GL_TEXTURE_BINDING_2D */, &t2d);
+            cur_tex = (uint32_t)t2d;
+            if (cur_tex && g_active_tex_unit < TBO_TEX_UNITS) g_bound_tbo_tex[g_active_tex_unit] = cur_tex;
+        }
+        tbo_link_record(cur_tex, ifmt, buf);
+        apple_tbo_buf_t *b = apple_get_tbo_buf(buf, 0);
+        static int tb_log = 0;
+        if (tb_log < 6) {
+            tb_log++;
+            w64_log("[gl-es] apple glTexBuffer unit=%u tex=%u buf=%u shadow_sz=%zu",
+                g_active_tex_unit, cur_tex, buf, b ? b->size : 0);
+        }
+        apple_upload_tbo_2d(cur_tex, b ? b->data : NULL, b ? (intptr_t)b->size : 16);
+        RETV();
+    }
+#endif
     void (*p)(uint32_t, uint32_t, uint32_t) = resolve_glTexBuffer();
     uint32_t tgt = AU(0), ifmt = AU(1), buf = AU(2);
     if (p) {
@@ -877,6 +1286,40 @@ static void es_glTexBuffer(CPU *c)
             }
         }
     }
+    RETV();
+}
+
+static void es_glTextureBuffer(CPU *c)
+{
+    if (!w64_gles) DESKTOP("glTextureBuffer");
+    uint32_t tex = AU(0), ifmt = AU(1), buf = AU(2);
+#ifdef __APPLE__
+    tbo_link_record(tex, ifmt, buf);
+    apple_tbo_buf_t *b = apple_get_tbo_buf(buf, 0);
+    w64_log("[gl-es] apple glTextureBuffer(tex=%u, ifmt=%#x, buf=%u, shadow_sz=%zu)",
+        tex, ifmt, buf, b ? b->size : 0);
+    apple_upload_tbo_2d(tex, b ? b->data : NULL, b ? (intptr_t)b->size : 16);
+    RETV();
+#endif
+    HOST(p, "glTextureBuffer", void (*)(uint32_t, uint32_t, uint32_t));
+    if (p) p(tex, ifmt, buf);
+    RETV();
+}
+
+static void es_glTextureBufferEXT(CPU *c)
+{
+    if (!w64_gles) DESKTOP("glTextureBufferEXT");
+    uint32_t tex = AU(0), ifmt = AU(2), buf = AU(3);
+#ifdef __APPLE__
+    tbo_link_record(tex, ifmt, buf);
+    apple_tbo_buf_t *b = apple_get_tbo_buf(buf, 0);
+    w64_log("[gl-es] apple glTextureBufferEXT(tex=%u, ifmt=%#x, buf=%u, shadow_sz=%zu)",
+        tex, ifmt, buf, b ? b->size : 0);
+    apple_upload_tbo_2d(tex, b ? b->data : NULL, b ? (intptr_t)b->size : 16);
+    RETV();
+#endif
+    HOST(p, "glTextureBufferEXT", void (*)(uint32_t, uint32_t, uint32_t, uint32_t));
+    if (p) p(tex, AU(1), ifmt, buf);
     RETV();
 }
 
@@ -922,6 +1365,70 @@ static void es_glTexBufferRange(CPU *c)
     RETV();
 }
 
+static void es_glDrawElementsBaseVertex(CPU *c)
+{
+    uint32_t mode = AU(0), type = AU(2);
+    int32_t count = AI(1), basev = AI(4);
+    const void *indices = AP(3);
+    HOST(p_de, "glDrawElements", void (*)(uint32_t, int32_t, uint32_t, const void *));
+    if (!w64_gles) {
+        HOST(p_ext, "glDrawElementsBaseVertex", void (*)(uint32_t, int32_t, uint32_t, const void *, int32_t));
+        if (p_ext) p_ext(mode, count, type, indices, basev);
+    } else if (basev == 0 || count <= 0) {
+        if (p_de) p_de(mode, count, type, indices);
+    } else {
+        /* Pure ES 3.0 emulation: add basev to each index in a scratch EBO */
+        HOST(gi, "glGetIntegerv", void (*)(uint32_t, int32_t *));
+        HOST(bb, "glBindBuffer", void (*)(uint32_t, uint32_t));
+        HOST(gb, "glGenBuffers", void (*)(int32_t, uint32_t *));
+        HOST(bd, "glBufferData", void (*)(uint32_t, intptr_t, const void *, uint32_t));
+        HOST(mr, "glMapBufferRange", void *(*)(uint32_t, intptr_t, intptr_t, uint32_t));
+        HOST(um, "glUnmapBuffer", uint8_t (*)(uint32_t));
+        int32_t old_ebo = 0;
+        if (gi) gi(0x8895 /* GL_ELEMENT_ARRAY_BUFFER_BINDING */, &old_ebo);
+        size_t esz = (type == 0x1405 /* UNSIGNED_INT */) ? 4 : (type == 0x1403 /* UNSIGNED_SHORT */) ? 2 : 1;
+        size_t bytes = (size_t)count * esz;
+        const void *src = indices;
+        int mapped = 0;
+        if (old_ebo != 0 && mr) {
+            src = mr(0x8893 /* GL_ELEMENT_ARRAY_BUFFER */, (intptr_t)(uintptr_t)indices, (intptr_t)bytes, 0x1 /* GL_MAP_READ_BIT */);
+            mapped = (src != NULL);
+        }
+        static uint8_t *scratch = NULL;
+        static size_t scratch_cap = 0;
+        static uint32_t scratch_ebo = 0;
+        if (bytes > scratch_cap) {
+            scratch = (uint8_t *)realloc(scratch, bytes);
+            scratch_cap = bytes;
+        }
+        if (src && scratch) {
+            if (esz == 4) {
+                const uint32_t *in = (const uint32_t *)src;
+                uint32_t *out = (uint32_t *)scratch;
+                for (int32_t i = 0; i < count; i++) out[i] = (uint32_t)((int32_t)in[i] + basev);
+            } else if (esz == 2) {
+                const uint16_t *in = (const uint16_t *)src;
+                uint16_t *out = (uint16_t *)scratch;
+                for (int32_t i = 0; i < count; i++) out[i] = (uint16_t)((int32_t)in[i] + basev);
+            } else {
+                const uint8_t *in = (const uint8_t *)src;
+                for (int32_t i = 0; i < count; i++) scratch[i] = (uint8_t)((int32_t)in[i] + basev);
+            }
+        }
+        if (mapped && um) um(0x8893);
+        if (!scratch_ebo && gb) gb(1, &scratch_ebo);
+        if (scratch_ebo && bb && bd && p_de && src && scratch) {
+            bb(0x8893, scratch_ebo);
+            bd(0x8893, (intptr_t)bytes, scratch, 0x88E0 /* GL_STREAM_DRAW */);
+            p_de(mode, count, type, (const void *)0);
+            bb(0x8893, (uint32_t)old_ebo);
+        }
+    }
+    extern int w64_glcheck; extern void gl_check(const char *);
+    if (w64_glcheck) gl_check("glDrawElementsBaseVertex");
+    RETV();
+}
+
 static const w64_export_t es_exports[] = {
     { "OPENGL32.dll", "glBindFramebuffer", es_glBindFramebuffer },
     { "OPENGL32.dll", "glGetUniformLocation", es_glGetUniformLocation },
@@ -929,6 +1436,7 @@ static const w64_export_t es_exports[] = {
     { "OPENGL32.dll", "glRenderbufferStorageMultisample", es_glRenderbufferStorageMultisample },
     { "OPENGL32.dll", "glCopyTexSubImage2D", es_glCopyTexSubImage2D },
     { "OPENGL32.dll", "glCreateShader", es_glCreateShader },
+    { "OPENGL32.dll", "glCompileShader", es_glCompileShader },
     { "OPENGL32.dll", "glPolygonMode", es_glPolygonMode },
     { "OPENGL32.dll", "glPointSize", es_glPointSize },
     { "OPENGL32.dll", "glBindFragDataLocation", es_glBindFragDataLocation },
@@ -936,6 +1444,10 @@ static const w64_export_t es_exports[] = {
     { "OPENGL32.dll", "glDepthRange", es_glDepthRange },
     { "OPENGL32.dll", "glDrawBuffer", es_glDrawBuffer },
     { "OPENGL32.dll", "glMapBuffer", es_glMapBuffer },
+    { "OPENGL32.dll", "glMapBufferRange", es_glMapBufferRange },
+    { "OPENGL32.dll", "glMapBufferRangeEXT", es_glMapBufferRange },
+    { "OPENGL32.dll", "glUnmapBuffer", es_glUnmapBuffer },
+    { "OPENGL32.dll", "glUnmapBufferOES", es_glUnmapBuffer },
     { "OPENGL32.dll", "glEnable", es_glEnable },
     { "OPENGL32.dll", "glDisable", es_glDisable },
     { "OPENGL32.dll", "glTexImage2D", es_glTexImage2D },
@@ -950,9 +1462,12 @@ static const w64_export_t es_exports[] = {
     { "OPENGL32.dll", "glTexStorage3D", es_glTexStorage3D },
     { "OPENGL32.dll", "glTexStorage2D", es_glTexStorage2D },
     { "OPENGL32.dll", "glBlitFramebuffer", es_glBlitFramebuffer },
+    { "OPENGL32.dll", "glDrawElementsBaseVertex", es_glDrawElementsBaseVertex },
     { "OPENGL32.dll", "glBindBuffer", es_glBindBuffer },
     { "OPENGL32.dll", "glBindBufferARB", es_glBindBuffer },
     { "OPENGL32.dll", "glBufferData", es_glBufferData },
+    { "OPENGL32.dll", "glBufferSubData", es_glBufferSubData },
+    { "OPENGL32.dll", "glBufferSubDataARB", es_glBufferSubData },
     { "OPENGL32.dll", "glBufferDataARB", es_glBufferData },
     { "OPENGL32.dll", "glActiveTexture", es_glActiveTexture },
     { "OPENGL32.dll", "glActiveTextureARB", es_glActiveTexture },
@@ -963,6 +1478,8 @@ static const w64_export_t es_exports[] = {
     { "OPENGL32.dll", "glTexBufferARB", es_glTexBuffer },
     { "OPENGL32.dll", "glTexBufferEXT", es_glTexBuffer },
     { "OPENGL32.dll", "glTexBufferOES", es_glTexBuffer },
+    { "OPENGL32.dll", "glTextureBuffer", es_glTextureBuffer },
+    { "OPENGL32.dll", "glTextureBufferEXT", es_glTextureBufferEXT },
     { "OPENGL32.dll", "glTexBufferRange", es_glTexBufferRange },
     { "OPENGL32.dll", "glTexBufferRangeEXT", es_glTexBufferRange },
     { "OPENGL32.dll", "glTexBufferRangeOES", es_glTexBufferRange },

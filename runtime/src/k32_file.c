@@ -180,7 +180,7 @@ static void settings_defaults(const char *path)
 {
     /* values forced on every start; none of them is in the game's settings menu */
     static const char *keys[][2] = {
-        { "texture_scale_big", "0.5" }, { "curve_resolution", "2.5" }, { "soundeffect_cache_size_mb", "64" },
+        { "texture_scale_big", "0.25" }, { "curve_resolution", "2.5" }, { "soundeffect_cache_size_mb", "16" },
         { "antialias", "0" }, { NULL, NULL }
     };
     static char buf[65536], out[66000];
@@ -216,9 +216,10 @@ static void settings_defaults(const char *path)
     if (!f) return;
     fwrite(out, 1, o, f);
     fclose(f);
-    w64_log("[lowmem] %s: texture_scale_big 0.5, curve_resolution 2.5, soundeffect_cache 64 MB, antialias 0", path);
+    w64_log("[lowmem] %s: texture_scale_big 0.25, curve_resolution 2.5, soundeffect_cache 16 MB, antialias 0", path);
 }
 
+extern void mew_boot_log(const char *fmt, ...);
 static uint64_t open_file(const char *path, uint32_t access, uint32_t disp, uint32_t flags)
 {
     size_t pl = strlen(path);
@@ -369,9 +370,9 @@ static void GetFileTime_(CPU *c)
     fobj_t *o = fobj(A(0));
     struct stat st;
     if (!o || fstat(o->fd, &st)) RET(0);
-    if (A(1)) wr64(A(1), ft_from_ts(st.st_ctim));
-    if (A(2)) wr64(A(2), ft_from_ts(st.st_atim));
-    if (A(3)) wr64(A(3), ft_from_ts(st.st_mtim));
+    if (A(1)) wr64(A(1), ft_from_ts(st.st_ctimespec));
+    if (A(2)) wr64(A(2), ft_from_ts(st.st_atimespec));
+    if (A(3)) wr64(A(3), ft_from_ts(st.st_mtimespec));
     RET(1);
 }
 static void GetFileInformationByHandleEx_(CPU *c)
@@ -385,9 +386,9 @@ static void GetFileInformationByHandleEx_(CPU *c)
     memset(b, 0, n);
     if (cls == 0 && n >= 40) {           /* FileBasicInfo */
         uint64_t t;
-        t = ft_from_ts(st.st_ctim); memcpy(b, &t, 8);
-        t = ft_from_ts(st.st_atim); memcpy(b + 8, &t, 8);
-        t = ft_from_ts(st.st_mtim); memcpy(b + 16, &t, 8); memcpy(b + 24, &t, 8);
+        t = ft_from_ts(st.st_ctimespec); memcpy(b, &t, 8);
+        t = ft_from_ts(st.st_atimespec); memcpy(b + 8, &t, 8);
+        t = ft_from_ts(st.st_mtimespec); memcpy(b + 16, &t, 8); memcpy(b + 24, &t, 8);
         uint32_t a = attrs_of(&st, o->path); memcpy(b + 32, &a, 4);
         RET(1);
     }
@@ -473,9 +474,9 @@ static int fill_attr_data(const char *p, uint8_t *b)
     uint32_t a = attrs_of(&st, p);
     uint64_t t;
     memcpy(b, &a, 4);
-    t = ft_from_ts(st.st_ctim); memcpy(b + 4, &t, 8);
-    t = ft_from_ts(st.st_atim); memcpy(b + 12, &t, 8);
-    t = ft_from_ts(st.st_mtim); memcpy(b + 20, &t, 8);
+    t = ft_from_ts(st.st_ctimespec); memcpy(b + 4, &t, 8);
+    t = ft_from_ts(st.st_atimespec); memcpy(b + 12, &t, 8);
+    t = ft_from_ts(st.st_mtimespec); memcpy(b + 20, &t, 8);
     uint32_t hi = (uint32_t)((uint64_t)st.st_size >> 32), lo = (uint32_t)st.st_size;
     if (S_ISDIR(st.st_mode)) hi = lo = 0;
     memcpy(b + 28, &hi, 4); memcpy(b + 32, &lo, 4);
