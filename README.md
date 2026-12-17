@@ -14,7 +14,7 @@ A huge thank you to the creator of the original **`mewgenics-android`** port! Th
 
 ## Key Features & Performance
 
-- **Locked 60 FPS Gameplay:** Runs smoothly at 60 FPS on Apple Silicon iOS/iPadOS hardware (extensively tested on entry-level **iPad A16 (6 GB RAM)** and **iPhone 17 Pro Max**).
+- **Locked 60 FPS Gameplay:** Runs smoothly at 60 FPS on Apple Silicon iOS/iPadOS hardware (extensively tested on entry-level **iPad A16 (6 GB RAM)**).
 - **Automatic Jetsam-Aware Memory Scaling:** Queries `os_proc_available_memory()` at launch to dynamically adapt to your device's RAM:
   - **Low-RAM Devices (< 5 GB Jetsam budget, e.g., 4–6 GB iPads/iPhones):** Automatically enables the 4 GB file-backed swap arena (`W64_LOWMEM=1`, `BIG_MIN = 128 KB`) with `MAP_FIXED` physical page reclamation and `texture_scale_big 0.25`. Keeps active RAM around **~3.1 GB** with **> 1.0 GB of free headroom**.
   - **Mid-RAM Devices (5–7 GB Jetsam budget, e.g., 8 GB devices):** Disables the flash-file arena (`W64_LOWMEM=0`) for significantly faster direct-from-RAM loading and raises `texture_scale_big` to `0.5`.
